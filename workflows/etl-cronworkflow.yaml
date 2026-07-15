@@ -1,0 +1,115 @@
+# etl-cronworkflow.yaml
+#
+# Schedules the ETL DAG (defined in etl-workflow.yaml) to run automatically
+# once a day, simulating a nightly batch load in a production DataOps setup.
+#
+# Submit with:
+#   argo cron create workflows/etl-cronworkflow.yaml
+
+apiVersion: argoproj.io/v1alpha1
+kind: CronWorkflow
+metadata:
+  name: sales-etl-daily
+  namespace: argo
+spec:
+  schedule: "0 3 * * *"          # every day at 03:00
+  timezone: "Europe/Zurich"
+  concurrencyPolicy: "Forbid"     # skip a new run if the previous one is still going
+  startingDeadlineSeconds: 300
+  successfulJobsHistoryLimit: 5
+  failedJobsHistoryLimit: 5
+
+  workflowSpec:
+    entrypoint: etl-dag
+    serviceAccountName: argo-workflow
+
+    arguments:
+      parameters:
+        - name: etl-image
+          value: "sales-etl:latest"
+        - name: pg-host
+          value: "postgres.default.svc.cluster.local"
+        - name: pg-database
+          value: "sales_dw"
+        - name: pg-user
+          value: "etl_user"
+
+    volumes:
+      - name: shared-data
+        emptyDir: {}
+
+    templates:
+      - name: etl-dag
+        dag:
+          tasks:
+            - name: generate-data
+              template: generate-data
+            - name: extract-transform
+              template: extract-transform
+              dependencies: [generate-data]
+            - name: load
+              template: load
+              dependencies: [extract-transform]
+            - name: verify
+              template: verify
+              dependencies: [load]
+
+      - name: generate-data
+        container:
+          image: "{{workflow.parameters.etl-image}}"
+          command: [python]
+          args: ["etl/generate_source_data.py"]
+          volumeMounts:
+            - name: shared-data
+              mountPath: /app/data
+
+      - name: extract-transform
+        container:
+          image: "{{workflow.parameters.etl-image}}"
+          command: [python]
+          args: ["etl/etl_pipeline.py"]
+          env:
+            - name: ETL_SKIP_DB
+              value: "true"
+          volumeMounts:
+            - name: shared-data
+              mountPath: /app/data
+
+      - name: load
+        container:
+          image: "{{workflow.parameters.etl-image}}"
+          command: [python]
+          args: ["etl/etl_pipeline.py"]
+          env:
+            - name: PGHOST
+              value: "{{workflow.parameters.pg-host}}"
+            - name: PGDATABASE
+              value: "{{workflow.parameters.pg-database}}"
+            - name: PGUSER
+              value: "{{workflow.parameters.pg-user}}"
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: sales-dw-credentials
+                  key: password
+          volumeMounts:
+            - name: shared-data
+              mountPath: /app/data
+
+      - name: verify
+        container:
+          image: "{{workflow.parameters.etl-image}}"
+          command: [python]
+          args: ["etl/verify_load.py"]
+          env:
+            - name: PGHOST
+              value: "{{workflow.parameters.pg-host}}"
+            - name: PGDATABASE
+              value: "{{workflow.parameters.pg-database}}"
+            - name: PGUSER
+              value: "{{workflow.parameters.pg-user}}"
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: sales-dw-credentials
+                  key: password

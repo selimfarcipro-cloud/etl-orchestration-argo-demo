@@ -1,0 +1,129 @@
+# etl-workflow.yaml
+#
+# Argo Workflow orchestrating the ETL pipeline from the companion project
+# `etl-pipeline-docker-postgres` as a DAG of steps, instead of running it as
+# a single docker-compose job.
+#
+# Steps:
+#   1. generate-data   -> creates the raw CSV export
+#   2. extract-transform -> runs extract+transform, writes local artifacts
+#      (kept as a separate step from load so a failed load can be retried
+#      without re-running the transform logic)
+#   3. load            -> loads clean/rejected rows into PostgreSQL
+#   4. verify          -> runs post-load sanity checks (row counts, aggregates)
+#
+# `load` depends on `extract-transform`; `verify` depends on `load`.
+# Each step reuses the same container image built from the ETL project's
+# Dockerfile (see manifests/README notes on building/pushing that image).
+#
+# Submit with:
+#   argo submit workflows/etl-workflow.yaml --watch
+
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: sales-etl-
+  namespace: argo
+  labels:
+    project: etl-pipeline-docker-postgres
+spec:
+  entrypoint: etl-dag
+  serviceAccountName: argo-workflow
+  ttlStrategy:
+    secondsAfterCompletion: 3600
+    secondsAfterSuccess: 1800
+    secondsAfterFailure: 86400
+
+  arguments:
+    parameters:
+      - name: etl-image
+        value: "sales-etl:latest"
+      - name: pg-host
+        value: "postgres.default.svc.cluster.local"
+      - name: pg-database
+        value: "sales_dw"
+      - name: pg-user
+        value: "etl_user"
+
+  volumes:
+    - name: shared-data
+      emptyDir: {}
+
+  templates:
+    - name: etl-dag
+      dag:
+        tasks:
+          - name: generate-data
+            template: generate-data
+
+          - name: extract-transform
+            template: extract-transform
+            dependencies: [generate-data]
+
+          - name: load
+            template: load
+            dependencies: [extract-transform]
+
+          - name: verify
+            template: verify
+            dependencies: [load]
+
+    - name: generate-data
+      container:
+        image: "{{workflow.parameters.etl-image}}"
+        command: [python]
+        args: ["etl/generate_source_data.py"]
+        volumeMounts:
+          - name: shared-data
+            mountPath: /app/data
+
+    - name: extract-transform
+      container:
+        image: "{{workflow.parameters.etl-image}}"
+        command: [python]
+        args: ["etl/etl_pipeline.py"]
+        env:
+          - name: ETL_SKIP_DB
+            value: "true"
+        volumeMounts:
+          - name: shared-data
+            mountPath: /app/data
+
+    - name: load
+      container:
+        image: "{{workflow.parameters.etl-image}}"
+        command: [python]
+        args: ["etl/etl_pipeline.py"]
+        env:
+          - name: PGHOST
+            value: "{{workflow.parameters.pg-host}}"
+          - name: PGDATABASE
+            value: "{{workflow.parameters.pg-database}}"
+          - name: PGUSER
+            value: "{{workflow.parameters.pg-user}}"
+          - name: PGPASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: sales-dw-credentials
+                key: password
+        volumeMounts:
+          - name: shared-data
+            mountPath: /app/data
+
+    - name: verify
+      container:
+        image: "{{workflow.parameters.etl-image}}"
+        command: [python]
+        args: ["etl/verify_load.py"]
+        env:
+          - name: PGHOST
+            value: "{{workflow.parameters.pg-host}}"
+          - name: PGDATABASE
+            value: "{{workflow.parameters.pg-database}}"
+          - name: PGUSER
+            value: "{{workflow.parameters.pg-user}}"
+          - name: PGPASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: sales-dw-credentials
+                key: password

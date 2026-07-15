@@ -1,0 +1,90 @@
+# postgres.yaml
+#
+# Minimal in-cluster PostgreSQL for local testing with Minikube.
+# Not meant for production use (single replica, no backup strategy) —
+# purpose here is only to give the Argo Workflow a real database target
+# to load into, mirroring the `postgres` service in docker-compose.yml
+# from the companion ETL project.
+
+apiVersion: v1
+kind: Secret
+metadata:
+  name: sales-dw-credentials
+  namespace: default
+type: Opaque
+stringData:
+  password: "etl_password"
+
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: postgres-pvc
+  namespace: default
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 1Gi
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres
+  namespace: default
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: postgres
+  template:
+    metadata:
+      labels:
+        app: postgres
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:16-alpine
+          ports:
+            - containerPort: 5432
+          env:
+            - name: POSTGRES_DB
+              value: "sales_dw"
+            - name: POSTGRES_USER
+              value: "etl_user"
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: sales-dw-credentials
+                  key: password
+          volumeMounts:
+            - name: postgres-storage
+              mountPath: /var/lib/postgresql/data
+            - name: init-schema
+              mountPath: /docker-entrypoint-initdb.d
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "etl_user", "-d", "sales_dw"]
+            initialDelaySeconds: 5
+            periodSeconds: 5
+      volumes:
+        - name: postgres-storage
+          persistentVolumeClaim:
+            claimName: postgres-pvc
+        - name: init-schema
+          configMap:
+            name: postgres-init-schema
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: default
+spec:
+  selector:
+    app: postgres
+  ports:
+    - port: 5432
+      targetPort: 5432
